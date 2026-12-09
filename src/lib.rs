@@ -185,6 +185,12 @@ where
         error: Option<Error>,
         system_theme: Option<oneshot::Sender<theme::Mode>>,
 
+        /// Android: a janela nativa só existe depois do primeiro `resumed`.
+        /// Criar a janela (e a superfície do wgpu) antes disso falha com
+        /// `RawWindowHandle(Unavailable)`; então o app só é conduzido a partir dele.
+        #[cfg(target_os = "android")]
+        resumed: bool,
+
         #[cfg(target_arch = "wasm32")]
         canvas: Option<web_sys::HtmlCanvasElement>,
     }
@@ -197,6 +203,9 @@ where
         receiver: control_receiver,
         error: None,
         system_theme: Some(system_theme_sender),
+
+        #[cfg(target_os = "android")]
+        resumed: false,
 
         #[cfg(target_arch = "wasm32")]
         canvas: None,
@@ -216,6 +225,16 @@ where
                         .system_theme()
                         .map(conversion::theme_mode)
                         .unwrap_or_default(),
+                );
+            }
+
+            // Android: agora há janela nativa. Solta o que ficou represado.
+            #[cfg(target_os = "android")]
+            if !self.resumed {
+                self.resumed = true;
+                self.process_event(
+                    event_loop,
+                    Event::EventLoopAwakened(winit::event::Event::AboutToWait),
                 );
             }
         }
@@ -307,6 +326,12 @@ where
             }
 
             self.sender.start_send(event).expect("Send event");
+
+            // Android: sem janela nativa ainda, os eventos ficam na fila.
+            #[cfg(target_os = "android")]
+            if !self.resumed {
+                return;
+            }
 
             loop {
                 let poll = self.instance.as_mut().poll(&mut self.context);
