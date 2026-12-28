@@ -1,6 +1,6 @@
-diff -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
---- a/iced_winit/src/conversion.rs	2026-10-02 21:30:47.125363716 -0300
-+++ b/iced_winit/src/conversion.rs	2026-10-02 21:30:47.628402867 -0300
+diff --color -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
+--- a/iced_winit/src/conversion.rs	2026-12-28 20:01:19.449467804 -0300
++++ b/iced_winit/src/conversion.rs	2026-12-28 20:01:19.481287962 -0300
 @@ -233,13 +233,13 @@
          WindowEvent::KeyboardInput { is_synthetic, .. } if is_synthetic => None,
          WindowEvent::KeyboardInput { event, .. } => Some(Event::Keyboard({
@@ -35,9 +35,9 @@ diff -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
                  {
                      // TODO: Fix inconsistent API on Wasm
                      event.text
-diff -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
---- a/iced_winit/src/lib.rs	2026-10-02 21:30:47.125554709 -0300
-+++ b/iced_winit/src/lib.rs	2026-10-02 21:30:47.628145888 -0300
+diff --color -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
+--- a/iced_winit/src/lib.rs	2026-12-28 20:01:19.469467715 -0300
++++ b/iced_winit/src/lib.rs	2026-12-28 20:01:19.481483980 -0300
 @@ -64,6 +64,29 @@
  use std::slice;
  use std::sync::Arc;
@@ -86,3 +86,275 @@ diff -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
      let event_loop = EventLoop::with_user_event()
          .build()
          .expect("Create event loop");
+@@ -151,6 +185,16 @@
+         error: Option<Error>,
+         system_theme: Option<oneshot::Sender<theme::Mode>>,
+ 
++        /// Android: a janela nativa só existe depois do primeiro `resumed`.
++        /// Criar a janela (e a superfície do wgpu) antes disso falha com
++        /// `RawWindowHandle(Unavailable)`; então o app só é conduzido a partir dele.
++        #[cfg(target_os = "android")]
++        resumed: bool,
++
++        /// Android: a última área útil vista (as barras do sistema e o teclado).
++        #[cfg(target_os = "android")]
++        content_rect: Option<(i32, i32, i32, i32)>,
++
+         #[cfg(target_arch = "wasm32")]
+         canvas: Option<web_sys::HtmlCanvasElement>,
+     }
+@@ -164,6 +208,12 @@
+         error: None,
+         system_theme: Some(system_theme_sender),
+ 
++        #[cfg(target_os = "android")]
++        resumed: false,
++
++        #[cfg(target_os = "android")]
++        content_rect: None,
++
+         #[cfg(target_arch = "wasm32")]
+         canvas: None,
+     };
+@@ -184,6 +234,33 @@
+                         .unwrap_or_default(),
+                 );
+             }
++
++            // Android: agora há janela nativa. Solta o que ficou represado.
++            #[cfg(target_os = "android")]
++            if !self.resumed {
++                self.resumed = true;
++                self.process_event(
++                    event_loop,
++                    Event::EventLoopAwakened(winit::event::Event::AboutToWait),
++                );
++            } else {
++                // De volta do segundo plano, com uma janela nativa nova.
++                self.process_event(
++                    event_loop,
++                    Event::EventLoopAwakened(winit::event::Event::Resumed),
++                );
++            }
++        }
++
++        #[cfg(target_os = "android")]
++        fn suspended(
++            &mut self,
++            event_loop: &winit::event_loop::ActiveEventLoop,
++        ) {
++            self.process_event(
++                event_loop,
++                Event::EventLoopAwakened(winit::event::Event::Suspended),
++            );
+         }
+ 
+         fn new_events(
+@@ -252,6 +329,9 @@
+             &mut self,
+             event_loop: &winit::event_loop::ActiveEventLoop,
+         ) {
++            #[cfg(target_os = "android")]
++            self.watch_content_rect(event_loop);
++
+             self.process_event(
+                 event_loop,
+                 Event::EventLoopAwakened(winit::event::Event::AboutToWait),
+@@ -263,6 +343,44 @@
+     where
+         F: Future<Output = ()>,
+     {
++        /// O winit não avisa quando a área útil muda (barras, teclado), só
++        /// registra um aviso no log. Aqui a mudança vira um `Resized` do mesmo
++        /// tamanho: o app relê a área e a janela é redesenhada.
++        #[cfg(target_os = "android")]
++        fn watch_content_rect(
++            &mut self,
++            event_loop: &winit::event_loop::ActiveEventLoop,
++        ) {
++            let app = android::get_android_app();
++
++            let Some(window) = app.native_window() else {
++                return;
++            };
++
++            let rect = app.content_rect();
++            let rect = (rect.left, rect.top, rect.right, rect.bottom);
++
++            if self.content_rect == Some(rect) {
++                return;
++            }
++
++            self.content_rect = Some(rect);
++
++            let size = winit::dpi::PhysicalSize::new(
++                window.width().max(0) as u32,
++                window.height().max(0) as u32,
++            );
++
++            self.process_event(
++                event_loop,
++                Event::EventLoopAwakened(winit::event::Event::WindowEvent {
++                    // No Android só há uma janela, e este é o id dela.
++                    window_id: winit::window::WindowId::dummy(),
++                    event: winit::event::WindowEvent::Resized(size),
++                }),
++            );
++        }
++
+         fn process_event(
+             &mut self,
+             event_loop: &winit::event_loop::ActiveEventLoop,
+@@ -274,6 +392,12 @@
+ 
+             self.sender.start_send(event).expect("Send event");
+ 
++            // Android: sem janela nativa ainda, os eventos ficam na fila.
++            #[cfg(target_os = "android")]
++            if !self.resumed {
++                return;
++            }
++
+             loop {
+                 let poll = self.instance.as_mut().poll(&mut self.context);
+ 
+@@ -745,6 +869,48 @@
+                             );
+                         }
+                     }
++                    // Android: a janela nativa vai ser destruída. Sem soltar a
++                    // superfície, ela fica presa a uma janela morta e a tela
++                    // volta preta.
++                    event::Event::Suspended => {
++                        for (_id, window) in window_manager.iter_mut() {
++                            window.surface = None;
++                        }
++                    }
++                    event::Event::Resumed => {
++                        let Some(compositor) = compositor.as_mut() else {
++                            continue;
++                        };
++
++                        for (id, window) in window_manager.iter_mut() {
++                            // O aparelho pode ter girado em segundo plano.
++                            let resized = event::WindowEvent::Resized(
++                                window.raw.inner_size(),
++                            );
++                            window.state.update(
++                                &program,
++                                &window.raw,
++                                &resized,
++                            );
++
++                            let size = window.state.physical_size();
++                            window.surface = Some(compositor.create_surface(
++                                window.raw.clone(),
++                                size.width,
++                                size.height,
++                            ));
++
++                            if let Some(event) = conversion::window_event(
++                                resized,
++                                window.state.scale_factor(),
++                                window.state.modifiers(),
++                            ) {
++                                events.push((id, event));
++                            }
++
++                            window.raw.request_redraw();
++                        }
++                    }
+                     event::Event::UserEvent(action) => {
+                         run_action(
+                             action,
+@@ -779,6 +945,11 @@
+                             continue;
+                         };
+ 
++                        // Suspenso: não há onde desenhar.
++                        if window.surface.is_none() {
++                            continue;
++                        }
++
+                         let physical_size = window.state.physical_size();
+                         let mut logical_size = window.state.logical_size();
+ 
+@@ -802,11 +973,13 @@
+                             );
+                             layout_span.finish();
+ 
+-                            current_compositor.configure_surface(
+-                                &mut window.surface,
+-                                physical_size.width,
+-                                physical_size.height,
+-                            );
++                            if let Some(surface) = window.surface.as_mut() {
++                                current_compositor.configure_surface(
++                                    surface,
++                                    physical_size.width,
++                                    physical_size.height,
++                                );
++                            }
+ 
+                             window.surface_version =
+                                 window.state.surface_version();
+@@ -978,10 +1151,14 @@
+ 
+                         window.draw_preedit();
+ 
++                        let Some(surface) = window.surface.as_mut() else {
++                            continue;
++                        };
++
+                         let present_span = debug::present(id);
+                         match current_compositor.present(
+                             &mut window.renderer,
+-                            &mut window.surface,
++                            surface,
+                             window.state.viewport(),
+                             window.state.background_color(),
+                             || window.raw.pre_present_notify(),
+@@ -1003,15 +1180,16 @@
+                                         window.state.physical_size();
+ 
+                                     if error == compositor::SurfaceError::Lost {
+-                                        window.surface = current_compositor
+-                                            .create_surface(
++                                        window.surface = Some(
++                                            current_compositor.create_surface(
+                                                 window.raw.clone(),
+                                                 physical_size.width,
+                                                 physical_size.height,
+-                                            );
++                                            ),
++                                        );
+                                     } else {
+                                         current_compositor.configure_surface(
+-                                            &mut window.surface,
++                                            surface,
+                                             physical_size.width,
+                                             physical_size.height,
+                                         );
+diff --color -ru a/iced_winit/src/window.rs b/iced_winit/src/window.rs
+--- a/iced_winit/src/window.rs	2026-12-28 20:01:19.471364173 -0300
++++ b/iced_winit/src/window.rs	2026-12-28 20:01:19.511467526 -0300
+@@ -75,7 +75,7 @@
+                 raw: window,
+                 state,
+                 exit_on_close_request,
+-                surface,
++                surface: Some(surface),
+                 surface_version,
+                 renderer,
+                 mouse_interaction: mouse::Interaction::None,
+@@ -167,7 +167,9 @@
+     pub state: State<P>,
+     pub exit_on_close_request: bool,
+     pub mouse_interaction: mouse::Interaction,
+-    pub surface: C::Surface,
++    /// `None` enquanto o app está suspenso no Android: a janela nativa foi
++    /// destruída, e com ela a superfície.
++    pub surface: Option<C::Surface>,
+     pub surface_version: u64,
+     pub renderer: P::Renderer,
+     pub redraw_at: Option<Instant>,

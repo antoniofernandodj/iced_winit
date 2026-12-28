@@ -191,6 +191,10 @@ where
         #[cfg(target_os = "android")]
         resumed: bool,
 
+        /// Android: a última área útil vista (as barras do sistema e o teclado).
+        #[cfg(target_os = "android")]
+        content_rect: Option<(i32, i32, i32, i32)>,
+
         #[cfg(target_arch = "wasm32")]
         canvas: Option<web_sys::HtmlCanvasElement>,
     }
@@ -206,6 +210,9 @@ where
 
         #[cfg(target_os = "android")]
         resumed: false,
+
+        #[cfg(target_os = "android")]
+        content_rect: None,
 
         #[cfg(target_arch = "wasm32")]
         canvas: None,
@@ -236,7 +243,24 @@ where
                     event_loop,
                     Event::EventLoopAwakened(winit::event::Event::AboutToWait),
                 );
+            } else {
+                // De volta do segundo plano, com uma janela nativa nova.
+                self.process_event(
+                    event_loop,
+                    Event::EventLoopAwakened(winit::event::Event::Resumed),
+                );
             }
+        }
+
+        #[cfg(target_os = "android")]
+        fn suspended(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+        ) {
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::Suspended),
+            );
         }
 
         fn new_events(
@@ -305,6 +329,9 @@ where
             &mut self,
             event_loop: &winit::event_loop::ActiveEventLoop,
         ) {
+            #[cfg(target_os = "android")]
+            self.watch_content_rect(event_loop);
+
             self.process_event(
                 event_loop,
                 Event::EventLoopAwakened(winit::event::Event::AboutToWait),
@@ -316,6 +343,44 @@ where
     where
         F: Future<Output = ()>,
     {
+        /// O winit não avisa quando a área útil muda (barras, teclado), só
+        /// registra um aviso no log. Aqui a mudança vira um `Resized` do mesmo
+        /// tamanho: o app relê a área e a janela é redesenhada.
+        #[cfg(target_os = "android")]
+        fn watch_content_rect(
+            &mut self,
+            event_loop: &winit::event_loop::ActiveEventLoop,
+        ) {
+            let app = android::get_android_app();
+
+            let Some(window) = app.native_window() else {
+                return;
+            };
+
+            let rect = app.content_rect();
+            let rect = (rect.left, rect.top, rect.right, rect.bottom);
+
+            if self.content_rect == Some(rect) {
+                return;
+            }
+
+            self.content_rect = Some(rect);
+
+            let size = winit::dpi::PhysicalSize::new(
+                window.width().max(0) as u32,
+                window.height().max(0) as u32,
+            );
+
+            self.process_event(
+                event_loop,
+                Event::EventLoopAwakened(winit::event::Event::WindowEvent {
+                    // No Android só há uma janela, e este é o id dela.
+                    window_id: winit::window::WindowId::dummy(),
+                    event: winit::event::WindowEvent::Resized(size),
+                }),
+            );
+        }
+
         fn process_event(
             &mut self,
             event_loop: &winit::event_loop::ActiveEventLoop,
@@ -804,6 +869,48 @@ async fn run_instance<P>(
                             );
                         }
                     }
+                    // Android: a janela nativa vai ser destruída. Sem soltar a
+                    // superfície, ela fica presa a uma janela morta e a tela
+                    // volta preta.
+                    event::Event::Suspended => {
+                        for (_id, window) in window_manager.iter_mut() {
+                            window.surface = None;
+                        }
+                    }
+                    event::Event::Resumed => {
+                        let Some(compositor) = compositor.as_mut() else {
+                            continue;
+                        };
+
+                        for (id, window) in window_manager.iter_mut() {
+                            // O aparelho pode ter girado em segundo plano.
+                            let resized = event::WindowEvent::Resized(
+                                window.raw.inner_size(),
+                            );
+                            window.state.update(
+                                &program,
+                                &window.raw,
+                                &resized,
+                            );
+
+                            let size = window.state.physical_size();
+                            window.surface = Some(compositor.create_surface(
+                                window.raw.clone(),
+                                size.width,
+                                size.height,
+                            ));
+
+                            if let Some(event) = conversion::window_event(
+                                resized,
+                                window.state.scale_factor(),
+                                window.state.modifiers(),
+                            ) {
+                                events.push((id, event));
+                            }
+
+                            window.raw.request_redraw();
+                        }
+                    }
                     event::Event::UserEvent(action) => {
                         run_action(
                             action,
@@ -838,6 +945,11 @@ async fn run_instance<P>(
                             continue;
                         };
 
+                        // Suspenso: não há onde desenhar.
+                        if window.surface.is_none() {
+                            continue;
+                        }
+
                         let physical_size = window.state.physical_size();
                         let mut logical_size = window.state.logical_size();
 
@@ -861,11 +973,13 @@ async fn run_instance<P>(
                             );
                             layout_span.finish();
 
-                            current_compositor.configure_surface(
-                                &mut window.surface,
-                                physical_size.width,
-                                physical_size.height,
-                            );
+                            if let Some(surface) = window.surface.as_mut() {
+                                current_compositor.configure_surface(
+                                    surface,
+                                    physical_size.width,
+                                    physical_size.height,
+                                );
+                            }
 
                             window.surface_version =
                                 window.state.surface_version();
@@ -1037,10 +1151,14 @@ async fn run_instance<P>(
 
                         window.draw_preedit();
 
+                        let Some(surface) = window.surface.as_mut() else {
+                            continue;
+                        };
+
                         let present_span = debug::present(id);
                         match current_compositor.present(
                             &mut window.renderer,
-                            &mut window.surface,
+                            surface,
                             window.state.viewport(),
                             window.state.background_color(),
                             || window.raw.pre_present_notify(),
@@ -1062,15 +1180,16 @@ async fn run_instance<P>(
                                         window.state.physical_size();
 
                                     if error == compositor::SurfaceError::Lost {
-                                        window.surface = current_compositor
-                                            .create_surface(
+                                        window.surface = Some(
+                                            current_compositor.create_surface(
                                                 window.raw.clone(),
                                                 physical_size.width,
                                                 physical_size.height,
-                                            );
+                                            ),
+                                        );
                                     } else {
                                         current_compositor.configure_surface(
-                                            &mut window.surface,
+                                            surface,
                                             physical_size.width,
                                             physical_size.height,
                                         );
