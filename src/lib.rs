@@ -1341,6 +1341,30 @@ async fn run_instance<P>(
                                     &mut messages,
                                 );
 
+                            // Antes de tratar as mensagens: o toque pode tirar
+                            // o widget da tela, e ele nunca saberia que o dedo
+                            // saiu de cima.
+                            if window.state.release_finger() {
+                                let (state, _) = user_interfaces
+                                    .get_mut(&id)
+                                    .expect("Get user interface")
+                                    .update(
+                                        &[core::Event::Mouse(
+                                            core::mouse::Event::CursorLeft,
+                                        )],
+                                        window.state.cursor(),
+                                        &mut window.renderer,
+                                        &mut clipboard,
+                                        &mut messages,
+                                    );
+
+                                uis_stale |= matches!(
+                                    state,
+                                    user_interface::State::Outdated
+                                );
+                                window.raw.request_redraw();
+                            }
+
                             #[cfg(feature = "unconditional-rendering")]
                             window.request_redraw(
                                 window::RedrawRequest::NextFrame,

@@ -1,6 +1,6 @@
-diff --color -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
---- a/iced_winit/src/conversion.rs	2026-12-28 20:01:19.449467804 -0300
-+++ b/iced_winit/src/conversion.rs	2026-12-28 20:01:19.481287962 -0300
+diff -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
+--- a/iced_winit/src/conversion.rs	2026-12-29 13:09:34.974078828 -0300
++++ b/iced_winit/src/conversion.rs	2026-12-29 13:42:24.634678209 -0300
 @@ -233,13 +233,13 @@
          WindowEvent::KeyboardInput { is_synthetic, .. } if is_synthetic => None,
          WindowEvent::KeyboardInput { event, .. } => Some(Event::Keyboard({
@@ -35,9 +35,9 @@ diff --color -ru a/iced_winit/src/conversion.rs b/iced_winit/src/conversion.rs
                  {
                      // TODO: Fix inconsistent API on Wasm
                      event.text
-diff --color -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
---- a/iced_winit/src/lib.rs	2026-12-28 20:01:19.469467715 -0300
-+++ b/iced_winit/src/lib.rs	2026-12-28 20:01:19.481483980 -0300
+diff -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
+--- a/iced_winit/src/lib.rs	2026-12-29 13:09:34.974205081 -0300
++++ b/iced_winit/src/lib.rs	2026-12-29 13:42:24.634906660 -0300
 @@ -64,6 +64,29 @@
  use std::slice;
  use std::sync::Arc;
@@ -335,9 +335,117 @@ diff --color -ru a/iced_winit/src/lib.rs b/iced_winit/src/lib.rs
                                              physical_size.width,
                                              physical_size.height,
                                          );
-diff --color -ru a/iced_winit/src/window.rs b/iced_winit/src/window.rs
---- a/iced_winit/src/window.rs	2026-12-28 20:01:19.471364173 -0300
-+++ b/iced_winit/src/window.rs	2026-12-28 20:01:19.511467526 -0300
+@@ -1163,6 +1341,30 @@
+                                     &mut messages,
+                                 );
+ 
++                            // Antes de tratar as mensagens: o toque pode tirar
++                            // o widget da tela, e ele nunca saberia que o dedo
++                            // saiu de cima.
++                            if window.state.release_finger() {
++                                let (state, _) = user_interfaces
++                                    .get_mut(&id)
++                                    .expect("Get user interface")
++                                    .update(
++                                        &[core::Event::Mouse(
++                                            core::mouse::Event::CursorLeft,
++                                        )],
++                                        window.state.cursor(),
++                                        &mut window.renderer,
++                                        &mut clipboard,
++                                        &mut messages,
++                                    );
++
++                                uis_stale |= matches!(
++                                    state,
++                                    user_interface::State::Outdated
++                                );
++                                window.raw.request_redraw();
++                            }
++
+                             #[cfg(feature = "unconditional-rendering")]
+                             window.request_redraw(
+                                 window::RedrawRequest::NextFrame,
+diff -ru a/iced_winit/src/window/state.rs b/iced_winit/src/window/state.rs
+--- a/iced_winit/src/window/state.rs	2026-12-29 13:09:34.974346570 -0300
++++ b/iced_winit/src/window/state.rs	2026-12-29 13:42:24.635077605 -0300
+@@ -4,7 +4,7 @@
+ use crate::graphics::Viewport;
+ use crate::program::{self, Program};
+ 
+-use winit::event::{Touch, WindowEvent};
++use winit::event::{Touch, TouchPhase, WindowEvent};
+ use winit::window::Window;
+ 
+ use std::fmt::{Debug, Formatter};
+@@ -19,6 +19,7 @@
+     viewport: Viewport,
+     surface_version: u64,
+     cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
++    finger_left: bool,
+     modifiers: winit::keyboard::ModifiersState,
+     theme: Option<P::Theme>,
+     theme_mode: theme::Mode,
+@@ -75,6 +76,7 @@
+             viewport,
+             surface_version: 0,
+             cursor_position: None,
++            finger_left: false,
+             modifiers: winit::keyboard::ModifiersState::default(),
+             theme,
+             theme_mode,
+@@ -115,6 +117,20 @@
+             .unwrap_or(mouse::Cursor::Unavailable)
+     }
+ 
++    /// Android: o dedo que saiu da tela não deixa ponteiro para trás, ou o
++    /// widget tocado ficaria com o `hover` aceso. Só depois de a interface
++    /// tratar o evento: é pela posição que ela sabe quem foi tocado.
++    ///
++    /// Devolve `true` se o ponteiro sumiu e a janela precisa ser redesenhada.
++    pub fn release_finger(&mut self) -> bool {
++        if !std::mem::take(&mut self.finger_left) {
++            return false;
++        }
++
++        self.cursor_position = None;
++        true
++    }
++
+     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
+         self.modifiers
+     }
+@@ -163,14 +179,23 @@
+                 );
+                 self.surface_version += 1;
+             }
+-            WindowEvent::CursorMoved { position, .. }
+-            | WindowEvent::Touch(Touch {
+-                location: position, ..
+-            }) => {
++            WindowEvent::CursorMoved { position, .. } => {
+                 self.cursor_position = Some(*position);
++                self.finger_left = false;
++            }
++            WindowEvent::Touch(Touch {
++                location, phase, ..
++            }) => {
++                self.cursor_position = Some(*location);
++                self.finger_left = cfg!(target_os = "android")
++                    && matches!(
++                        phase,
++                        TouchPhase::Ended | TouchPhase::Cancelled
++                    );
+             }
+             WindowEvent::CursorLeft { .. } => {
+                 self.cursor_position = None;
++                self.finger_left = false;
+             }
+             WindowEvent::ModifiersChanged(new_modifiers) => {
+                 self.modifiers = new_modifiers.state();
+diff -ru a/iced_winit/src/window.rs b/iced_winit/src/window.rs
+--- a/iced_winit/src/window.rs	2026-12-29 13:09:34.974409684 -0300
++++ b/iced_winit/src/window.rs	2026-12-29 13:42:24.635015850 -0300
 @@ -75,7 +75,7 @@
                  raw: window,
                  state,

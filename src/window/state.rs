@@ -4,7 +4,7 @@ use crate::core::{mouse, theme, window};
 use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
-use winit::event::{Touch, WindowEvent};
+use winit::event::{Touch, TouchPhase, WindowEvent};
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
@@ -19,6 +19,7 @@ where
     viewport: Viewport,
     surface_version: u64,
     cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    finger_left: bool,
     modifiers: winit::keyboard::ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
@@ -75,6 +76,7 @@ where
             viewport,
             surface_version: 0,
             cursor_position: None,
+            finger_left: false,
             modifiers: winit::keyboard::ModifiersState::default(),
             theme,
             theme_mode,
@@ -113,6 +115,20 @@ where
             })
             .map(mouse::Cursor::Available)
             .unwrap_or(mouse::Cursor::Unavailable)
+    }
+
+    /// Android: o dedo que saiu da tela não deixa ponteiro para trás, ou o
+    /// widget tocado ficaria com o `hover` aceso. Só depois de a interface
+    /// tratar o evento: é pela posição que ela sabe quem foi tocado.
+    ///
+    /// Devolve `true` se o ponteiro sumiu e a janela precisa ser redesenhada.
+    pub fn release_finger(&mut self) -> bool {
+        if !std::mem::take(&mut self.finger_left) {
+            return false;
+        }
+
+        self.cursor_position = None;
+        true
     }
 
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
@@ -163,14 +179,23 @@ where
                 );
                 self.surface_version += 1;
             }
-            WindowEvent::CursorMoved { position, .. }
-            | WindowEvent::Touch(Touch {
-                location: position, ..
-            }) => {
+            WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = Some(*position);
+                self.finger_left = false;
+            }
+            WindowEvent::Touch(Touch {
+                location, phase, ..
+            }) => {
+                self.cursor_position = Some(*location);
+                self.finger_left = cfg!(target_os = "android")
+                    && matches!(
+                        phase,
+                        TouchPhase::Ended | TouchPhase::Cancelled
+                    );
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_position = None;
+                self.finger_left = false;
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();
